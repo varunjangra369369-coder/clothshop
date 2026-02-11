@@ -22,6 +22,10 @@ SUPABASE_ANON_KEY = os.getenv("SUPABASE_ANON_KEY")
 VAPID_PUBLIC_KEY = os.getenv("VAPID_PUBLIC_KEY")
 VAPID_PRIVATE_KEY = os.getenv("VAPID_PRIVATE_KEY")
 VAPID_SUBJECT = os.getenv("VAPID_SUBJECT", "mailto:admin@example.com")
+APP_BASE_URL = os.getenv("APP_BASE_URL", "https://local-clothshop.vercel.app").rstrip("/")
+SUPABASE_ACTIVITY_TABLE = os.getenv("SUPABASE_ACTIVITY_TABLE", "activity_keepalive")
+SUPABASE_ACTIVITY_ENABLED = os.getenv("SUPABASE_ACTIVITY_ENABLED", "true").lower() == "true"
+SUPABASE_ACTIVITY_INTERVAL_SECONDS = int(os.getenv("SUPABASE_ACTIVITY_INTERVAL_SECONDS", str(24 * 60 * 60)))
 
 if not SUPABASE_URL or not SUPABASE_ANON_KEY:
     raise RuntimeError(
@@ -42,6 +46,7 @@ LOGIN_RATE_LIMIT_WINDOW_SECONDS = 15 * 60
 LOGIN_RATE_LIMIT_BLOCK_SECONDS = 15 * 60
 _login_attempts = {}
 _csrf_unsafe_methods = {"POST", "PUT", "PATCH", "DELETE"}
+_last_supabase_activity_ts = 0.0
 
 
 @app.context_processor
@@ -95,6 +100,11 @@ def csrf_protect():
             "error.html",
             error="Invalid or missing security token. Please refresh and try again.",
         ), 400
+
+
+@app.before_request
+def keep_supabase_active():
+    _touch_supabase_activity_if_due()
 
 
 @app.route("/sw.js")
@@ -183,6 +193,49 @@ def _verify_password(stored_password: str, candidate_password: str):
         except Exception:
             return False
     return stored_password == candidate_password
+
+
+def _touch_supabase_activity_if_due():
+    global _last_supabase_activity_ts
+
+    if not SUPABASE_ACTIVITY_ENABLED:
+        return
+
+    now_ts = time.time()
+    if now_ts - _last_supabase_activity_ts < SUPABASE_ACTIVITY_INTERVAL_SECONDS:
+        return
+
+    try:
+        marker = uuid.uuid4().hex
+        insert_result = None
+        insert_payloads = [{"marker": marker, "note": "heartbeat"}, {}]
+        for payload in insert_payloads:
+            try:
+                insert_result = supabase.table(SUPABASE_ACTIVITY_TABLE).insert(payload).execute()
+                break
+            except Exception:
+                insert_result = None
+
+        if insert_result is None:
+            return
+
+        inserted_id = None
+        inserted_row = insert_result.data[0] if insert_result.data else {}
+        if isinstance(inserted_row, dict):
+            inserted_id = inserted_row.get("id")
+
+        if inserted_id is not None:
+            supabase.table(SUPABASE_ACTIVITY_TABLE).delete().eq("id", inserted_id).execute()
+        else:
+            # Fallback delete by marker when the table does not expose inserted id in response.
+            try:
+                supabase.table(SUPABASE_ACTIVITY_TABLE).delete().eq("marker", marker).execute()
+            except Exception:
+                pass
+
+        _last_supabase_activity_ts = now_ts
+    except Exception:
+        _log_exception("supabase-activity-heartbeat")
 
 
 def _client_ip():
@@ -492,7 +545,7 @@ def feedback():
             {
                 "title": "B20X - New Feedback",
                 "body": f"{name} ({email}): {feedback_text}",
-                "url": "http://127.0.0.1:5000/admin/",
+                "url": f"{APP_BASE_URL}/admin/",
             }
         )
         session["fb_success"] = "Thank you for your feedback!"
@@ -819,7 +872,7 @@ def info():
                         {
                             "title": title_text,
                             "body": body_text,
-                            "url": "http://127.0.0.1:5000/info/",
+                            "url": f"{APP_BASE_URL}/info/",
                         }
                     )
                 else:
